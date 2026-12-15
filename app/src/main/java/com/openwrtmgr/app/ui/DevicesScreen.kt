@@ -224,7 +224,12 @@ fun DeviceScreen(mac: String, onBack: () -> Unit) {
     val isPhone = dev?.ipv4 != null && dev.ipv4 in com.openwrtmgr.app.data.phoneAddresses(ctx)
     if (confirmBlock && dev != null) Confirm(if (isPhone) "Block this phone?" else "Block ${dev.name}?",
         if (isPhone) "This is the device you're using. Blocking it cuts off its internet, and you'd have to undo it from another device." else "It stays on your network but can't reach the internet until you allow it again.", "Block",
-        onDismiss = { confirmBlock = false }) { ui.run("Blocking…", "Internet blocked for ${dev.name}", data::refresh) { r.setBlocked(dev.mac, dev.name, true) } }
+        onDismiss = { confirmBlock = false }) {
+            ui.run("Blocking…", null, data::refresh) {
+                val cut = r.setBlocked(dev.mac, dev.name, true, listOfNotNull(dev.ipv4) + dev.ipv6)
+                ui.toast(if (cut) "Internet blocked for ${dev.name}" else "Internet blocked for ${dev.name}. Anything already playing may keep going until it stops (see the README to cut it at once).")
+            }
+        }
 
     if (edit && dev != null) ReservationSheet(r, dev, onDismiss = { edit = false }) { data.refresh() }
     if (schedule && dev != null) ScheduleSheet(r, dev, onDismiss = { schedule = false }) { data.refresh() }
