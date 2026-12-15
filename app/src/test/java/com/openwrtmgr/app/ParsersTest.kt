@@ -201,4 +201,22 @@ class ParsersTest {
         val after = listOf(c("40001", 1_300), c("40002", 50))
         assertEquals(350L, conntrackDelta(before, after))
     }
+
+    @Test fun conntrackAddressNeverFlushesEverything() {
+        assertEquals("192.168.1.50", conntrackAddress(" 192.168.1.50 "))
+        assertEquals("fd00::1", conntrackAddress("fd00::1/64"))
+        assertEquals("fe80::1", conntrackAddress("fe80::1%br-lan"))
+        // An empty or junk write would flush every connection on the router.
+        listOf("", " ", "\n", "::", "...", "tv.lan", "1.2.3.4; reboot").forEach { assertNull(it, conntrackAddress(it)) }
+    }
+
+    @Test fun pauseCutLineMatchesTheSchedule() {
+        val line = pauseCutLine("AA:BB:CC:DD:EE:FF", "22:05", listOf("Mon", "Sun"))!!
+        assertTrue(line.startsWith("5 22 * * 0,1 for a in $(/sbin/ip neigh show | grep -i 'lladdr aa:bb:cc:dd:ee:ff'"))
+        assertTrue(line.endsWith("${Router.CUT_TAG} AA:BB:CC:DD:EE:FF"))
+        assertTrue("*[.:]*) echo \$a > /proc/net/nf_conntrack;;" in line)
+        assertTrue(pauseCutLine("aa:bb:cc:dd:ee:ff", "07:00:00", emptyList())!!.startsWith("0 7 * * * "))
+        assertNull(pauseCutLine("aa:bb'; reboot #", "22:00", emptyList()))
+        assertNull(pauseCutLine("AA:BB:CC:DD:EE:FF", "25:00", emptyList()))
+    }
 }

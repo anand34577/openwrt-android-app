@@ -195,8 +195,11 @@ class Router(val profile: RouterProfile, val ubus: Ubus, private val onPasswordC
         ubus.call("hostapd.$ifname", "del_client", args("addr" to mac.lowercase(), "reason" to 5, "deauth" to true, "ban_time" to banMs))
     }
 
-    /** Block/unblock internet access for a device: a fw4 rule rejecting its MAC towards wan. */
-    suspend fun setBlocked(mac: String, name: String, blocked: Boolean) {
+    /**
+     * Block/unblock internet access for a device: a fw4 rule rejecting its MAC towards wan.
+     * Blocking also cuts its open connections at [addresses]; false when the router refused that.
+     */
+    suspend fun setBlocked(mac: String, name: String, blocked: Boolean, addresses: List<String> = emptyList()): Boolean {
         val rules = parseFirewall(uci("firewall")).rules.filter { it.name.startsWith(BLOCK_PREFIX) && it.srcMac.any { m -> m.equals(mac, true) } }
         if (blocked && rules.isEmpty()) {
             uciAdd("firewall", "rule", mapOf("name" to "$BLOCK_PREFIX$name", "src" to "*", "dest" to "wan", "src_mac" to listOf(mac), "proto" to "all", "target" to "REJECT"))
@@ -204,6 +207,37 @@ class Router(val profile: RouterProfile, val ubus: Ubus, private val onPasswordC
             rules.forEach { uciDelete("firewall", it.section) }
         }
         apply()
+        if (!blocked) { runCatching { setPauseCut(mac, null) }; return true }
+        return dropConnections(addresses)
+    }
+
+    /**
+     * fw4 puts user rules after `ct state established accept`, so a new block rule only stops new
+     * connections: a video that's already playing keeps going. OpenWrt's kernel forgets every
+     * connection of an address written to /proc/net/nf_conntrack, so the next packet of that
+     * video is a new connection and hits the block. LuCI's default ACL doesn't allow the write
+     * (the README has the snippet that does): false when the router refused it.
+     */
+    suspend fun dropConnections(addresses: List<String>): Boolean {
+        for (ip in addresses.mapNotNull(::conntrackAddress).distinct()) try {
+            ubus.call("file", "write", args("path" to CONNTRACK, "data" to ip))
+        } catch (e: RouterException) {
+            // A refusal comes before the write. Other statuses can come back after the kernel already took it.
+            if (e.code == Ubus.PERMISSION_DENIED || e.code == 4) return false
+        }
+        return true
+    }
+
+    /**
+     * A scheduled pause starts on the router, with the app nowhere near, so its connections are cut
+     * by a root cron line at the start time (cron needs no extra ACL). A null [line] removes it.
+     */
+    private suspend fun setPauseCut(mac: String, line: String?) {
+        val tag = "$CUT_TAG ${mac.uppercase()}"
+        val cron = readFile(CRONTAB).lines().filter { it.isNotBlank() } // throws rather than reading as empty, so other jobs are never wiped
+        val others = cron.filterNot { it.endsWith(tag) }
+        if (line == null && others.size == cron.size) return
+        setCrontab((others + listOfNotNull(line)).joinToString("\n", postfix = "\n"))
     }
 
     /** Reserve an IP (and/or a name) for a MAC — a dnsmasq `config host`. Empty ip = name only. */
@@ -431,6 +465,7 @@ class Router(val profile: RouterProfile, val ubus: Ubus, private val onPasswordC
         if (start.isNotBlank() && stop.isNotBlank() && start > stop) { add(start, "23:59:59"); add("00:00", stop) }
         else add(start.ifBlank { null }, stop.ifBlank { null })
         apply()
+        runCatching { setPauseCut(mac, start.takeIf { stop.isNotBlank() }?.let { pauseCutLine(mac, it, weekdays) }) }
     }
 
     suspend fun setRuleEnabled(section: String, enabled: Boolean) {
@@ -498,7 +533,34 @@ class Router(val profile: RouterProfile, val ubus: Ubus, private val onPasswordC
         private val BASE_CONFIGS = listOf("system", "network", "wireless", "firewall", "dhcp", "dropbear", "uhttpd", "rpcd", "luci", "fstab", "ucitrack", "attendedsysupgrade", "dnsmasq", "odhcpd")
         const val BLOCK_PREFIX = "Block: "
         private const val WIFI_TAG = "# openwrtmgr-wifi"
+        const val CUT_TAG = "# openwrtmgr-cut"
+        private const val CRONTAB = "/etc/crontabs/root"
+        const val CONNTRACK = "/proc/net/nf_conntrack"
         private const val PKG = "/usr/libexec/package-manager-call"
         private const val NLBW = "/usr/libexec/nlbwmon-action"
     }
+}
+
+/**
+ * An address that's safe to write to /proc/net/nf_conntrack, or null. Anything that isn't one
+ * (an empty line above all) makes the kernel flush every connection on the router.
+ */
+fun conntrackAddress(ip: String): String? =
+    ip.trim().substringBefore('/').substringBefore('%')
+        .takeIf { it.matches(Regex("^[0-9A-Fa-f.:]{2,45}$")) && ('.' in it || ':' in it) && it.any(Char::isDigit) }
+
+private val CRON_DAYS = listOf("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
+
+/**
+ * Root cron line that cuts a paused device's open connections when its pause starts ([start] is
+ * "HH:MM", [weekdays] fw4's "Mon".."Sun", none = daily). It finds the device's current addresses
+ * in the neighbour table, so a new DHCP lease doesn't matter. Null for an unusable MAC or time.
+ */
+fun pauseCutLine(mac: String, start: String, weekdays: List<String>): String? {
+    if (!mac.matches(Regex("^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$"))) return null // goes into a shell line
+    val hm = start.split(':').map { it.toIntOrNull() ?: return null }
+    val (h, m) = hm.takeIf { it.size >= 2 && it[0] in 0..23 && it[1] in 0..59 } ?: return null
+    val dow = weekdays.map { CRON_DAYS.indexOf(it.take(3)) }.filter { it >= 0 }.distinct().sorted().joinToString(",").ifEmpty { "*" }
+    return "$m $h * * $dow for a in \$(/sbin/ip neigh show | grep -i 'lladdr ${mac.lowercase()}' | cut -d' ' -f1); " +
+        "do case \$a in *[.:]*) echo \$a > ${Router.CONNTRACK};; esac; done ${Router.CUT_TAG} ${mac.uppercase()}"
 }

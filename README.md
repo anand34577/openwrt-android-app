@@ -42,6 +42,21 @@ The app has several colour themes, including light, dark and AMOLED, and can fol
 - OpenWrt with LuCI (or at least `uhttpd` with `uhttpd-mod-ubus` and `rpcd`).
 - A login that is allowed to use ubus. The default `root` account works.
 - Some features need extra packages on the router and show a clear message if they are missing: `luci-app-wol` for Wake on LAN, and `luci-app-nlbwmon` for per-device data totals that last across reconnects and include wired devices.
+- Blocking a device stops its new connections straight away. To also cut the ones already open (a video that's already playing), the app asks the router to forget that device's connections, which LuCI's default permissions don't allow. If you want that, run this once on the router over SSH, then sign in to the app again:
+
+  ```sh
+  cat > /usr/share/rpcd/acl.d/openwrt-manager.json <<'EOF'
+  {
+    "openwrt-manager": {
+      "description": "OpenWrt Manager: cut a blocked device's open connections",
+      "write": { "file": { "/proc/net/nf_conntrack": [ "write" ] } }
+    }
+  }
+  EOF
+  /etc/init.d/rpcd restart
+  ```
+
+  This works for the `root` login. Another login also needs `openwrt-manager` in its `read`/`write` lists in `/etc/config/rpcd`. Scheduled pauses need none of this: they cut open connections with a cron job when the pause starts.
 - HTTPS is supported. The certificate is pinned the first time you connect, and the app refuses to connect if it later changes.
 
 Your password is stored on the phone only, encrypted with the Android Keystore, and only if you choose to remember it. The app never sends anything anywhere except to the router you add.
